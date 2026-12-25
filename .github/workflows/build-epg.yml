@@ -1,0 +1,111 @@
+name: Build original API EPG
+
+on:
+  workflow_dispatch:
+  # Check daily; the guard below only starts a new build after 5 full days
+  # have passed since the last successful build job.
+  schedule:
+    - cron: "17 0 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: read
+
+concurrency:
+  group: original-api-epg
+  cancel-in-progress: false
+
+jobs:
+  schedule-check:
+    runs-on: ubuntu-latest
+    outputs:
+      run_build: ${{ steps.gate.outputs.run_build }}
+    steps:
+      - name: Check five-day interval
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual run requested; starting build."
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Find the latest completed workflow run whose actual build job
+          # succeeded. Skipped daily checks must not reset the 5-day clock.
+          last_success=""
+          while IFS=$'\t' read -r run_id created_at; do
+            [ -z "$run_id" ] && continue
+            build_ok=$(gh run view "$run_id" --repo "$GH_REPO" --json jobs \
+              --jq '[.jobs[] | select(.name == "build" and .conclusion == "success")] | length')
+            if [ "$build_ok" = "1" ]; then
+              last_success="$created_at"
+              break
+            fi
+          done < <(gh run list --repo "$GH_REPO" --workflow build-epg.yml \
+            --status success --limit 30 --json databaseId,createdAt \
+            --jq '.[] | [.databaseId, .createdAt] | @tsv')
+
+          if [ -z "$last_success" ]; then
+            echo "No previous successful build found; starting first build."
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python - "$last_success" <<'PY'
+          import datetime, os, sys
+          last = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+          now = datetime.datetime.now(datetime.timezone.utc)
+          elapsed = (now - last).total_seconds()
+          due = elapsed >= 5 * 24 * 60 * 60
+          print(f"Last successful build: {last.isoformat()}")
+          print(f"Elapsed: {elapsed / 86400:.2f} days; build due: {due}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"run_build={'true' if due else 'false'}\n")
+          PY
+
+  build:
+    needs: schedule-check
+    if: needs.schedule-check.outputs.run_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build XMLTV from working provider APIs
+        env:
+          EPG_DAYS: "7"
+          EPG_PROVIDERS: "airtel,singtel,skynz,dishtv,samsungtv,zee5intl"
+        run: python scripts/build_epg.py
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: [schedule-check, build]
+    if: needs.schedule-check.outputs.run_build == 'true' && needs.build.result == 'success'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
